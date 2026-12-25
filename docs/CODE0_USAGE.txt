@@ -1,0 +1,35 @@
+Code0 / AI-Assisted Development & Verification Documentation
+================================================================================
+
+This document records how AI-assisted engineering and review were used during the design, implementation, hardening, and verification of LearnSphere – Learning Management Platform ("Learn. Track. Achieve.").
+
+Transparency Note
+--------------------------------------------------------------------------------
+
+All code, configurations, automated tests, and documentation in this repository were developed and verified iteratively. Automated suggestions and generated code were never accepted blindly; every behavior claim in the documentation was validated by inspecting the implemented source files, running automated test suites, linting, building production bundles, running dependency security audits, and exercising the live application in Chrome.
+
+How AI Assistance Was Used
+--------------------------------------------------------------------------------
+
+1. Reference Alignment & System Architecture
+   - Inspected the DevTrack reference repository (README.md, docs/*.txt, server/, client/) to align LearnSphere's three-tier structure, HttpOnly cookie + CSRF security model, MongoDB compound indexing, test database guardrails, and documentation depth.
+   - Designed LearnSphere as a new, independent LMS with 7 MongoDB collections (users, courses, lessons, enrollments, lessonprogresses, assignments, submissions) and three role boundaries (student, instructor, admin).
+
+2. Implementation & Iterative Hardening
+   - Built modular Express 5 routers, Zod 4 request validation schemas, role-based access control middleware, course ownership checks, enrollment gating, live progress recalculation, and React 19 UI views.
+   - Independent bug fixes discovered during verification:
+     - Transactional Fallback Fix: Initial backend integration tests surfaced a standalone MongoDB error ("This MongoDB deployment does not support retryable writes") inside runWithOptionalTransaction when running against MongoMemoryServer without a replica set. Updated isUnsupportedTransactionError and switched cascade deletes inside transactions to sequential execution, after which all 12 integration tests passed.
+     - Zod Security Upgrade: Running npm audit --omit=dev on server/ flagged zod <4.6.6 (GHSA-mrhx-c7xc-m3w5). Upgraded zod to ^4.6.7 and re-verified 0 production vulnerabilities and 12/12 passing API tests.
+     - Vitest Windows Path Alignment & UI Polish: Resolved Vitest setupFiles cwd drive-letter normalization when invoked from client/, added autoComplete attributes on /profile password inputs, clarified Student Dashboard progress copy, and fixed singular/plural count labels on Admin Users and Student Dashboard.
+     - Final Handover Cleanup & Atlas Hardening: Removed the temporary demo seed utility (server/src/utils/seed.js) so no hardcoded credentials or sample content ship in the handover package; replaced it with server/src/utils/createAdmin.js (`npm run create-admin`) for secure first-admin setup; hardened server/src/config/db.js and server/src/server.js with Atlas connection retries, explicit MONGODB_DB_NAME handling, and graceful shutdown; and extended runWithOptionalTransaction across lesson mutations and student progress synchronization.
+
+3. Independent Verification & Live Browser QA
+   - Executed backend syntax checks (node --check) and integration tests (node --test tests/*.test.js).
+   - Executed frontend component tests (vitest run), static analysis (eslint .), and production bundling (vite build).
+   - Executed production dependency audits (npm audit --omit=dev) across both server/ and client/.
+   - Verified the running application end-to-end in Google Chrome (1440x900 desktop and 375x812 mobile) across Student, Instructor, and Admin flows, capturing 10 real screenshots stored under docs/screenshots/.
+
+Conclusion
+--------------------------------------------------------------------------------
+
+AI assistance accelerated scaffolding and cross-file consistency, while correctness, security boundaries, and UI behavior were independently confirmed through automated tests, static checks, security audits, and live browser execution. Only genuinely executed checks and observed outcomes are reported across this repository's documentation.

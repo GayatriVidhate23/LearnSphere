@@ -1,0 +1,151 @@
+LearnSphere Testing Documentation
+================================================================================
+
+This document describes the automated backend integration tests, automated frontend Vitest/React Testing Library tests, test database safety controls, static analysis, production dependency audits, live Chrome QA checks, and observed results.
+
+1. Testing Approach & Frameworks
+--------------------------------------------------------------------------------
+
+- Backend Integration Testing: Uses Node.js's built-in test runner (node --test), assertion library (node:assert/strict), and native fetch API with cookie-jar & CSRF session tracking.
+- Isolated Express Binding: server/tests/api.test.js (../server/tests/api.test.js) imports both app and createApp from server/src/app.js (../server/src/app.js) and binds ephemeral OS-assigned ports (app.listen(0)), allowing full integration tests and isolated 429 rate-limit verification without interfering with dev servers.
+- Offline & Atlas Flexibility: When TEST_MONGODB_URI or MONGODB_URI is configured, tests run against the guarded *_test MongoDB Atlas/local database. When neither URI is present in the workspace, api.test.js falls back cleanly to an ephemeral MongoMemoryServer instance so tests remain runnable without external database credentials. Because live Atlas cluster credentials are not bundled in this handover repository, workspace test runs verified standalone MongoMemoryServer execution while Atlas URI handling, dbName configuration, connection retries, graceful shutdown, and replica-set transactions were verified through code inspection.
+- Frontend Unit & Component Testing: Uses Vitest 5 (vitest run), React Testing Library (@testing-library/react), @testing-library/jest-dom, @testing-library/user-event, and jsdom configured in client/vite.config.js (../client/vite.config.js) and client/src/test/setup.js (../client/src/test/setup.js).
+- Static Analysis & Security Audits: ESLint (eslint .), Vite production build (vite build), Node syntax checks (node --check), and production dependency vulnerability audits (npm audit --omit=dev).
+
+2. Test Environment & Database Safety Guards
+--------------------------------------------------------------------------------
+
+- Environment Configuration:
+  - Enforces process.env.NODE_ENV = "test" (suppresses Morgan access logs).
+  - Uses TEST_MONGODB_URI || MONGODB_URI when configured, connecting with dbName: TEST_MONGODB_DB_NAME || "learnsphere_automated_test".
+- Programmatic Safety Guards against Production Cleanup:
+  - assertSafeTestDatabase() verifies process.env.NODE_ENV === "test", requires the test database name to end with "_test", and rejects reserved names (learnsphere, devtrack, prod, production, main, admin, local, config).
+  - clearTestCollections() re-verifies assertSafeTestDatabase() and asserts mongoose.connection.name === TEST_DB_NAME before invoking deleteMany({}) across all 7 collections in before() and after() lifecycle hooks.
+
+3. Automated Backend Test Cases (server/tests/api.test.js)
+--------------------------------------------------------------------------------
+
+The backend integration suite runs 12 tests across 1 suite (LearnSphere API Integration Tests):
+
++----+-----------------------+------------------------------------------+----------------------------------------+
+| #  | Category              | Test Case                                | Verified Status / Behaviour            |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 1  | Health                | returns welcome and healthy database     | 200 on GET / and GET /api/health with  |
+|    |                       | status                                   | database: "connected"                  |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 2  | Auth & Expiration     | rejects unauthenticated and expired JWT  | 401 across 7 private route groups;     |
+|    |                       | requests across private routes           | 401 on expired JWT cookie              |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 3  | Registration, Empty   | registers students and instructors,      | 400 invalid signup, 400 admin signup   |
+|    | DB & RBAC             | blocks public admin signup, verifies     | blocked, 201 HttpOnly cookie set,      |
+|    |                       | empty DB dashboards, sets HttpOnly cookie| empty DB dashboards return 0s/[]       |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 4  | CSRF & Sanitization   | enforces CSRF protection, rejects        | 403 missing/mismatched X-CSRF-Token,   |
+|    |                       | MongoDB operator payloads, and rejects   | 400 $ne operator payload, 400 broken   |
+|    |                       | malformed JSON                           | JSON syntax                            |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 5  | Login, Profile &      | supports login, profile update, and      | 401 wrong password, 400/200 profile    |
+|    | Password Rotation     | password rotation revoking prior JWTs    | update, 400 reuse, 401 wrong current,  |
+|    |                       |                                          | 200 rotation revokes stale JWT (401)   |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 6  | Courses, Pagination & | enforces role permissions on courses,    | 403 student create & non-owner edit,   |
+|    | Ownership Isolation   | supports course CRUD, pagination,        | 400 unsafe URL, 404/403 draft hiding,  |
+|    |                       | sorting, and isolation                   | regex-escaped "(v2)" search, sort/page |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 7  | Lessons & Enrollment  | supports lesson creation (text, video,   | 400 unsafe videoUrl & empty text, 201  |
+|    | Gating                | mixed), reordering, validation, and      | text/mixed lessons, reorder PUT, 403   |
+|    |                       | enrollment gating                        | non-owner & unenrolled lesson access   |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 8  | Enrollment & Live     | supports enrollment, duplicate guard,    | 404 draft enroll, 201 enroll, 409 dup, |
+|    | Progress Calculation  | lesson completion, and live progress     | 50% -> 100% Completed -> 50% Active,   |
+|    |                       | recalculation                            | 200/403 instructor student roster      |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 9  | Assignments,          | supports assignment creation, student    | 400 rollover date "2026-02-30", 403    |
+|    | Submissions & Grading | submission, instructor evaluation, and   | unenrolled/non-owner/self-grade, 400   |
+|    |                       | strict boundaries                        | over-maxMarks, 200 grade, 400 re-edit  |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 10 | Role Dashboards       | computes role-specific MongoDB dashboard | 200 Student, Instructor, and Admin     |
+|    |                       | statistics for student, instructor, admin| dashboards with live DB metrics        |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 11 | Admin RBAC & Cascade  | enforces admin RBAC, user management,    | 403 non-admin, 400 self-deactivate/    |
+|    | Deletion              | deactivation session revocation, and     | delete, deactivation -> 403 session,   |
+|    |                       | cascade deletion                         | course delete cascades children (404)  |
++----+-----------------------+------------------------------------------+----------------------------------------+
+| 12 | Logout & Rate Limit   | invalidates JWT cookies on logout and    | Clears cookie, replayed JWT -> 401;    |
+|    |                       | enforces auth rate limiting (429)        | createApp({ authRateLimitMax: 2 }) 429 |
++----+-----------------------+------------------------------------------+----------------------------------------+
+
+4. Automated Frontend Test Suite (client/src/test/)
+--------------------------------------------------------------------------------
+
+The frontend Vitest suite executes 11 component and routing tests across 3 test files:
+
+- client/src/test/AuthPages.test.jsx (3 tests):
+  - Displays session-expiration notice and submits Login credentials.
+  - Displays API error banner when Login fails.
+  - Validates mismatched passwords on Register and submits Instructor role registration.
+- client/src/test/ProtectedAndDashboard.test.jsx (4 tests):
+  - Shows loading spinner and redirects unauthenticated users on ProtectedRoute.
+  - Redirects authenticated users away from GuestRoute and blocks non-admins on RoleRoute.
+  - Handles Dashboard loading error with working Retry and renders live StudentDashboard stats.
+  - Renders InstructorDashboard and AdminDashboard role-specific metrics cleanly.
+- client/src/test/LearningFlows.test.jsx (4 tests):
+  - Renders Courses catalog, triggers Next page pagination (page=2), and enrolls a student.
+  - Opens CourseFormModal for instructor and submits course creation with confirmation banner.
+  - Renders LessonViewer and toggles lesson completion progress, updating live progress percentage.
+  - Evaluates student submission via EvaluateSubmissionModal and renders AdminUsers table.
+
+5. How to Execute Tests & Quality Checks
+--------------------------------------------------------------------------------
+
+Code (bash):
+  # Backend syntax check and API integration tests
+  cd server
+  npm test
+
+  # Frontend component tests, lint, and production build
+  cd client
+  npm test
+  npm run lint
+  npm run build
+
+  # Production dependency security audits
+  cd server && npm audit --omit=dev
+  cd client && npm audit --omit=dev
+
+6. Actual Observed Verification Results
+--------------------------------------------------------------------------------
+
++----------------------------------+------------------------------------+----------------------------------------+
+| Check                            | Command                            | Observed Outcome                       |
++----------------------------------+------------------------------------+----------------------------------------+
+| Backend Syntax Checks            | node --check across src & tests    | Passed — 0 syntax errors.              |
++----------------------------------+------------------------------------+----------------------------------------+
+| Backend API Integration Suite    | cd server && npm test              | Passed — 12 / 12 tests passed, 0 fail, |
+|                                  |                                    | 0 skipped (15193.69ms suite /          |
+|                                  |                                    | 24777.28ms total) against              |
+|                                  |                                    | learnsphere_automated_test.            |
++----------------------------------+------------------------------------+----------------------------------------+
+| Frontend Component Suite         | cd client && npm test              | Passed — 3 test files, 11 / 11 tests   |
+|                                  |                                    | passed in 42.67s (Vitest v5.1.2).      |
++----------------------------------+------------------------------------+----------------------------------------+
+| Frontend ESLint                  | cd client && npm run lint          | Passed — 0 errors, 0 warnings.         |
++----------------------------------+------------------------------------+----------------------------------------+
+| Frontend Production Build        | cd client && npm run build         | Passed — 2341 modules built in 28.57s  |
+|                                  |                                    | (Vite v8.4.6).                         |
++----------------------------------+------------------------------------+----------------------------------------+
+| Dependency Security Audits       | npm audit --omit=dev               | Passed — 0 vulnerabilities in both     |
+|                                  |                                    | server/ and client/.                   |
++----------------------------------+------------------------------------+----------------------------------------+
+| Live Browser E2E Verification    | Chrome DevTools against localhost  | Passed — verified unauth redirect,     |
+|                                  | (backend :5000 + Vite :5173)       | Student login + HttpOnly cookie + F5   |
+|                                  |                                    | refresh persistence, Courses, Course   |
+|                                  |                                    | Details, Lesson Player video + toggle, |
+|                                  |                                    | Assignments, Profile, Instructor       |
+|                                  |                                    | dashboard & submission grading (91),   |
+|                                  |                                    | Admin dashboard & Manage Users, and    |
+|                                  |                                    | 375x812 mobile drawer with 0 uncaught  |
+|                                  |                                    | JS/React console errors.               |
++----------------------------------+------------------------------------+----------------------------------------+
+
+Note: No code coverage percentage instrumentation is configured or claimed.

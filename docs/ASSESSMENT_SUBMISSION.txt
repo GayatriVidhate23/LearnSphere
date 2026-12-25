@@ -1,0 +1,71 @@
+LearnSphere — Project Overview & Submission Summary
+================================================================================
+
+- Project: LearnSphere – Learning Management Platform
+- Tagline: Learn. Track. Achieve.
+- Stack: MongoDB Atlas, Express 5, React 19, Node.js, Vite 8, Tailwind CSS v4, React Router v7, Axios, Lucide React, Mongoose 9, Zod 4, Vitest, React Testing Library
+
+1. Project Overview
+--------------------------------------------------------------------------------
+
+LearnSphere is a full-stack MERN Learning Management System supporting three distinct user roles (Student, Instructor, and Admin) with backend-enforced role-based access control, resource ownership checks, HttpOnly cookie JWT authentication, CSRF protection, Zod request validation, live learning progress tracking, and role-specific dashboards.
+
+2. Implemented Features
+--------------------------------------------------------------------------------
+
+- Authentication & Profile Security:
+  - Registration (restricted to student and instructor roles), login, logout, profile updates (name and bio), and password rotation backed by bcryptjs (cost 12), HttpOnly cookies (learnsphere_token), double-submit CSRF tokens (learnsphere_csrf + X-CSRF-Token), and tokenVersion revocation.
+- Role-Specific Dashboards:
+  - Student Dashboard: Enrolled courses, completed courses, completed lesson ratios, pending assignments, average score percentage, average course progress bar, and recent grades.
+  - Instructor Dashboard: Course inventory, published courses, total lessons, unique enrolled students, pending evaluation queue, and average student completion across courses.
+  - Admin Dashboard: Platform user counts by role, course counts by status, total lessons, enrollments, completion rate, assessment activity, recent users, and recent courses.
+- Course & Lesson Management:
+  - Full course CRUD with category, level, status (Draft/Published/Archived), search, filters, sorting, pagination, and atomic cascade deletion.
+  - Text, embedded video (YouTube/Vimeo/MP4), and mixed lessons with curriculum reordering, publication toggles, and enrollment gating.
+- Enrollment, Lesson Completion & Progress Tracking:
+  - Student enrollment with duplicate guards, unenrollment cleanup, lesson completion toggling, and automatic MongoDB synchronization of Enrollment progress percentages and completion status.
+- Assignments, Submissions & Evaluation:
+  - Instructor assignment CRUD with maxMarks and strict calendar due-date checks; student assignment submissions (text + optional safe URL) with resubmission before grading; instructor grading with marks validation (<= maxMarks), status (Graded/Returned), and written feedback.
+- Admin User Management:
+  - Paginated, filterable user directory with user creation, role assignment, account activation/deactivation (with immediate tokenVersion revocation), and safe deletion blocking self-modification.
+
+3. Setup & Execution Instructions (Empty MongoDB Atlas Handover)
+--------------------------------------------------------------------------------
+
+The handover repository contains zero pre-created demo accounts or sample learning records. A new developer configures their own MongoDB Atlas database:
+
+Code (bash):
+  # 1. Install dependencies
+  cd server && npm install
+  cd ../client && npm install
+
+  # 2. Configure environment variables
+  # Copy server/.env.example to server/.env and set MONGODB_URI, MONGODB_DB_NAME=learnsphere, and JWT_SECRET (32+ chars)
+  # Optionally copy client/.env.example to client/.env
+
+  # 3. Optional: Provision the initial Administrator account securely (no default passwords)
+  cd server && npm run create-admin
+
+  # 4. Run locally
+  cd server && npm run dev
+  cd client && npm run dev
+
+  # 5. Run verification suites
+  cd server && npm test
+  cd client && npm test && npm run lint && npm run build
+
+4. Screenshot References (docs/screenshots/)
+--------------------------------------------------------------------------------
+
+Note: Screenshots below were captured during pre-handover live Chrome verification before removing demo seed data for clean handover.
+
+- docs/screenshots/student-dashboard.png — Student dashboard with enrolled course progress and assignment grades
+- docs/screenshots/instructor-dashboard.png — Instructor studio dashboard with course metrics and pending evaluations
+- docs/screenshots/admin-dashboard.png — Admin platform overview with user, course, and assessment aggregations
+- docs/screenshots/courses.png — Courses catalog with category/level/sort filters and progress bars
+- docs/screenshots/course-details.png — Course details page with curriculum, assignments, and enrolled progress
+- docs/screenshots/lesson-viewer.png — Lesson player with embedded video, reading notes, completion toggle, and syllabus
+- docs/screenshots/assignments.png — Assignments list with status badges and submission controls
+- docs/screenshots/submissions.png — Instructor evaluations & student submissions view with marks and feedback
+- docs/screenshots/admin-users.png — Admin Manage Users directory with role badges and account controls
+- docs/screenshots/profile.png — User profile and password change screen

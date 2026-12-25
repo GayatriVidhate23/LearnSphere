@@ -1,0 +1,141 @@
+LearnSphere Architecture
+================================================================================
+
+This document describes the system architecture, component responsibilities, authentication and authorization flow, middleware pipeline, data ownership model, progress synchronization, and role-specific dashboard aggregation workflows of LearnSphere – Learning Management Platform ("Learn. Track. Achieve."), based directly on the implemented source files.
+
+1. Overall Three-Tier Architecture
+--------------------------------------------------------------------------------
+
+LearnSphere is structured as a decoupled three-tier MERN application:
+
+Diagram (mermaid):
+  flowchart LR
+      Browser["User Browser"] --> Client["Frontend Tier: React 19 + Vite 8 + Tailwind CSS v4 (client/)"]
+      Client -->|"REST JSON + HttpOnly Cookie + X-CSRF-Token"| Server["Backend Tier: Node.js + Express 5 REST API (server/)"]
+      Server -->|"Mongoose 9 ODM (TLS)"| DB[("Database Tier: MongoDB Atlas")]
+
++--------------------------+-------------+--------------------------+------------------------------------------+
+| Tier                     | Directory   | Key Technologies         | Core Responsibilities                    |
++--------------------------+-------------+--------------------------+------------------------------------------+
+| Presentation (Frontend)  | client/     | React 19, Vite 8,        | Renders role-aware SPA routes, manages   |
+|                          |             | Tailwind CSS v4, React   | session state via HttpOnly cookies,      |
+|                          |             | Router v7, Axios,        | attaches CSRF headers, renders course    |
+|                          |             | Lucide React, Vitest     | catalogs, lesson video/text player,      |
+|                          |             |                          | submissions, grading modals, and admin   |
+|                          |             |                          | user controls.                           |
++--------------------------+-------------+--------------------------+------------------------------------------+
+| Application (Backend)    | server/     | Node.js, Express 5,      | Exposes RESTful JSON endpoints with Zod  |
+|                          |             | Mongoose 9, Zod 4,       | validation, HttpOnly cookie/CSRF auth,   |
+|                          |             | jsonwebtoken, bcryptjs,  | RBAC (student, instructor, admin),       |
+|                          |             | helmet, cors, morgan,    | ownership & enrollment checks, progress  |
+|                          |             | express-rate-limit       | tracking, and MongoDB aggregations.      |
++--------------------------+-------------+--------------------------+------------------------------------------+
+| Data (Database)          | MongoDB     | MongoDB + Mongoose 9     | Stores users, courses, lessons,          |
+|                          | Atlas       |                          | enrollments, lessonprogresses,           |
+|                          |             |                          | assignments, and submissions documents   |
+|                          |             |                          | with constraints and compound indexes.   |
++--------------------------+-------------+--------------------------+------------------------------------------+
+
+2. Frontend, Backend & Database Responsibilities
+--------------------------------------------------------------------------------
+
+Frontend (client/src/)
+~~~~~~~~~~~~~~~~~~~~~~
+- API Client (client/src/api/axios.js -> ../client/src/api/axios.js): Configures Axios with withCredentials: true targeting import.meta.env.VITE_API_URL || "http://localhost:5000/api". Automatically injects X-CSRF-Token from the learnsphere_csrf cookie (or /api/auth/csrf-token fallback) on POST/PUT/PATCH/DELETE requests, retries once on CSRF mismatch/expiry, and dispatches "learnsphere:unauthorized" on unexpected 401 responses.
+- Resource API Services (client/src/api/resources.js -> ../client/src/api/resources.js): Separates dashboard, course, lesson, enrollment, assignment, submission, and admin HTTP transport calls (with AbortSignal support) from presentation components.
+- Auth State (client/src/context/AuthContext.jsx -> ../client/src/context/AuthContext.jsx): Restores user sessions on load via GET /api/auth/me, exposes sessionMessage on unexpected expiration, and provides login, register, logout, updateProfile, and changePassword.
+- Routing, Role Guards & Shared UI (client/src/App.jsx -> ../client/src/App.jsx): Wraps /login and /register in GuestRoute (../client/src/components/GuestRoute.jsx), wraps authenticated pages in ProtectedRoute (../client/src/components/ProtectedRoute.jsx) and Layout (../client/src/components/Layout.jsx), and protects /admin/users with RoleRoute (../client/src/components/RoleRoute.jsx). Role-specific dashboards live under client/src/pages/dashboards/.
+
+Backend (server/src/)
+~~~~~~~~~~~~~~~~~~~~~
+- App Factory vs. Server Startup:
+  - server/src/app.js (../server/src/app.js) exports createApp({ authRateLimitMax, passwordRateLimitMax, apiRateLimitMax }) and a default Express instance without binding a network port.
+  - server/src/server.js (../server/src/server.js) loads dotenv configuration, verifies MONGODB_URI and JWT_SECRET (enforcing 32+ characters in production), connects via connectDB (../server/src/config/db.js) with Atlas retry/error handling and optional MONGODB_DB_NAME support, listens on process.env.PORT || 5000, and handles SIGINT/SIGTERM graceful shutdown via disconnectDB().
+  - server/src/utils/createAdmin.js (../server/src/utils/createAdmin.js) provides an interactive or environment-driven CLI (`npm run create-admin`) to provision the initial Administrator account on a fresh empty database without storing any hardcoded credentials.
+  - Decoupling createApp from server.js allows server/tests/api.test.js (../server/tests/api.test.js) to test full API workflows and isolated 429 rate-limit thresholds on ephemeral OS ports.
+- Routes, Middleware, Schemas & Controllers:
+  - Modular routes under server/src/routes/ apply protect (../server/src/middleware/authMiddleware.js), authorizeRoles (../server/src/middleware/roleMiddleware.js), and validateBody (../server/src/middleware/validateMiddleware.js) using schemas from server/src/utils/zodSchemas.js (../server/src/utils/zodSchemas.js).
+  - Shared course ownership, cascade deletion, progress recalculation, pagination/date/URL validation, and transaction helpers reside in server/src/utils/courseAccess.js, server/src/utils/progress.js, and server/src/utils/validators.js.
+
+3. Request-Response Lifecycle & Middleware Flow
+--------------------------------------------------------------------------------
+
+Every HTTP request passes through the Express pipeline in the exact order registered in server/src/app.js:
+
+Diagram (mermaid):
+  sequenceDiagram
+      participant U as React Client (Axios)
+      participant M as Security & Parse Middleware
+      participant G as Rate Limit & CSRF Guard
+      participant A as Auth, RBAC & Zod Guards
+      participant C as Controller & Helpers
+      participant DB as MongoDB Atlas
+
+      U->>M: Request + HttpOnly Cookie + X-CSRF-Token
+      M->>M: trust proxy -> helmet -> cors -> json(10kb) -> rejectMongoOperators -> morgan
+      M->>G: Match /api/*
+      G->>G: apiLimiter -> csrfProtect (Origin + Double-Submit Cookie)
+      alt Public Auth Route (/register or /login)
+          G->>A: authLimiter (25 req / 15 min) -> validateBody(Zod)
+      else Protected Resource Route
+          G->>A: protect() -> authorizeRoles(...) -> validateBody(Zod)
+          A-->>C: req.user + req.validatedBody attached
+      end
+      C->>DB: Role-scoped query / transaction / aggregation
+      DB-->>C: Query or aggregation result
+      C-->>U: JSON { success: true/false, ... }
+
+Middleware Execution Order in app.js
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1. trust proxy configuration (defaults to 1 in production, configurable via TRUST_PROXY).
+2. helmet() — applies standard security HTTP headers.
+3. cors({ origin, credentials: true, methods, allowedHeaders }) — validates origin against comma-separated CLIENT_URL origins while allowing requests with no Origin header.
+4. express.json({ limit: "10kb" }) — parses JSON bodies and caps payload size.
+5. rejectMongoOperators (../server/src/middleware/sanitizeMiddleware.js) — rejects $ / . / prototype-pollution keys across req.body, req.query, and req.params without mutating Express 5 read-only descriptors.
+6. morgan("dev") wrapper — suppressed when NODE_ENV === "test".
+7. apiLimiter (300 requests / 15 minutes on /api, skipping /api/health and /api/auth/csrf-token).
+8. csrfProtect (../server/src/middleware/csrfMiddleware.js) — enforces allowed Origin and constant-time X-CSRF-Token vs learnsphere_csrf verification on state-changing requests.
+9. Mounted routers: /api/auth, /api/courses, /api/lessons, /api/enrollments, /api/assignments, /api/submissions, /api/admin, /api/dashboard.
+10. Unmatched route handler (404 JSON) and global error handler (normalizes SyntaxError, ValidationError, and CastError to 400; masks internal 500 errors).
+
+4. Authentication, Role-Based Access Control & Token Invalidation
+--------------------------------------------------------------------------------
+
+1. Token Issuance (server/src/utils/generateToken.js -> ../server/src/utils/generateToken.js, server/src/utils/cookies.js):
+   - Signs { userId, tokenVersion, role } with process.env.JWT_SECRET ({ expiresIn: "7d" }).
+   - Sets JWT strictly inside the HttpOnly cookie learnsphere_token and issues a readable CSRF cookie learnsphere_csrf.
+2. Middleware Verification (protect + authorizeRoles):
+   - protect extracts JWT via extractAuthToken(req), verifies signature/expiry, validates decoded.userId ObjectId format, queries User.findById(decoded.userId).select("-password"), verifies user.isActive === true (returning 403 if deactivated), and checks (decoded.tokenVersion ?? 0) === (user.tokenVersion ?? 0).
+   - authorizeRoles(...roles) verifies req.user.role belongs to the permitted roles for that endpoint, returning 403 otherwise.
+3. Session Invalidation Triggers:
+   - Logout (POST /api/auth/logout): Increments user.tokenVersion when a valid token matches and clears cookies.
+   - Password Change (PUT /api/auth/password): Validates currentPassword, enforces newPassword !== currentPassword, hashes with bcryptjs (cost 12), increments tokenVersion, and rotates cookies.
+   - Admin Role Update / Deactivation (PATCH /api/admin/users/:id): Increments target user's tokenVersion whenever role or isActive changes.
+
+5. Data Ownership, Enrollment Gating, Progress Sync & Cascade Deletion
+--------------------------------------------------------------------------------
+
+Diagram (mermaid):
+  flowchart TD
+      User["User (_id, role, isActive, tokenVersion)"] -->|"instructor: ObjectId (1:N)"| Course["Course (_id, instructor, status)"]
+      Course -->|"course: ObjectId (1:N)"| Lesson["Lesson (_id, course, order)"]
+      Course -->|"course: ObjectId (1:N)"| Assignment["Assignment (_id, course, maxMarks)"]
+      User -->|"student: ObjectId (1:N)"| Enrollment["Enrollment (student + course unique)"]
+      Course -->|"course: ObjectId (1:N)"| Enrollment
+      Enrollment -->|"progress synced via LessonProgress"| LessonProgress["LessonProgress (student + lesson unique)"]
+      Lesson -->|"lesson: ObjectId (1:N)"| LessonProgress
+      Assignment -->|"assignment: ObjectId (1:N)"| Submission["Submission (assignment + student unique)"]
+      User -->|"student: ObjectId (1:N)"| Submission
+
+- Course Ownership (requireManagedCourse): Instructors may only update, reorder, delete, view rosters for, or grade submissions belonging to courses they own (course.instructor === req.user._id). Admins can manage any course platform-wide.
+- Enrollment Gating: Students cannot browse unpublished/draft courses (403/404), cannot open full lesson content (GET /api/lessons/course/:courseId or GET /api/lessons/:id -> 403) unless enrolled, and cannot view or submit assignments for courses they are not enrolled in (403).
+- Progress Synchronization (server/src/utils/progress.js): Toggling lesson completion (POST /api/lessons/:id/progress) upserts LessonProgress and calls recalculateStudentCourseProgress() inside runWithOptionalTransaction, computing completedLessonsCount, totalLessonsCount, progressPercent, and transitioning Enrollment.status between Active and Completed atomically. Creating, publishing/unpublishing, or deleting lessons updates Enrollment totals atomically via recalculateCourseEnrollments() inside runWithOptionalTransaction.
+- Transactional Cascade Cleanup (runWithOptionalTransaction + deleteCourseCascade): Deleting a course, lesson, unenrollment, assignment, or user executes sequentially inside a Mongoose ClientSession transaction on replica sets/Atlas and falls back cleanly to sequential deletes on standalone MongoDB instances (never swallowing non-topology errors).
+
+6. Role-Specific Dashboard Aggregations
+--------------------------------------------------------------------------------
+
+getDashboardStats (../server/src/controllers/dashboardController.js) executes parallel role-scoped MongoDB queries and $group aggregations on GET /api/dashboard:
+- Student: Computes enrolledCourses, completedCourses, inProgressCourses, averageProgress, lessonsCompleted, totalLessonsAcrossEnrollments, pendingAssignments, submittedAssignments, gradedSubmissions, and averageScorePercent alongside recentEnrollments, upcomingAssignments, and recentGrades.
+- Instructor: Aggregates course status breakdowns, totalLessons, totalAssignments, totalEnrollments, uniqueStudentsCount, averageStudentProgress, and submission status counts alongside recentCourses and up to 5 pendingEvaluations.
+- Admin: Aggregates platform-wide user role counts, activeUsersCount, course status counts, totalLessons, enrollment completion metrics, totalAssignments, and submission breakdowns alongside recentUsers and recentCourses.

@@ -1,0 +1,291 @@
+LearnSphere Database Design
+================================================================================
+
+LearnSphere uses MongoDB Atlas with Mongoose 9 (server/src/models/). Seven Mongoose models map to seven MongoDB collections: users, courses, lessons, enrollments, lessonprogresses, assignments, and submissions.
+
+1. Entity Relationship Diagram
+--------------------------------------------------------------------------------
+
+Diagram (mermaid):
+  erDiagram
+      USER ||--o{ COURSE : "teaches (instructor ref)"
+      USER ||--o{ ENROLLMENT : "enrolls (student ref)"
+      USER ||--o{ LESSONPROGRESS : "completes (student ref)"
+      USER ||--o{ SUBMISSION : "submits (student ref)"
+      USER ||--o{ SUBMISSION : "evaluates (evaluatedBy ref)"
+      COURSE ||--o{ LESSON : "contains (course ref)"
+      COURSE ||--o{ ENROLLMENT : "tracks (course ref)"
+      COURSE ||--o{ ASSIGNMENT : "assigns (course ref)"
+      COURSE ||--o{ LESSONPROGRESS : "aggregates (course ref)"
+      LESSON ||--o{ LESSONPROGRESS : "recorded in (lesson ref)"
+      ASSIGNMENT ||--o{ SUBMISSION : "receives (assignment ref)"
+
+      USER {
+          ObjectId _id PK
+          string name
+          string email UK
+          string password
+          string role
+          boolean isActive
+          string bio
+          string avatar
+          number tokenVersion
+          date createdAt
+          date updatedAt
+      }
+
+      COURSE {
+          ObjectId _id PK
+          string title
+          string description
+          string category
+          string level
+          string status
+          string thumbnail
+          number estimatedHours
+          ObjectId instructor FK
+          date createdAt
+          date updatedAt
+      }
+
+      LESSON {
+          ObjectId _id PK
+          ObjectId course FK
+          ObjectId instructor FK
+          string title
+          string contentType
+          string textContent
+          string videoUrl
+          number durationMinutes
+          number order
+          boolean isPublished
+          date createdAt
+          date updatedAt
+      }
+
+      ENROLLMENT {
+          ObjectId _id PK
+          ObjectId student FK
+          ObjectId course FK
+          string status
+          number progressPercent
+          number completedLessonsCount
+          number totalLessonsCount
+          date enrolledAt
+          date completedAt
+          date lastAccessedAt
+          date createdAt
+          date updatedAt
+      }
+
+      LESSONPROGRESS {
+          ObjectId _id PK
+          ObjectId student FK
+          ObjectId course FK
+          ObjectId lesson FK
+          boolean completed
+          date completedAt
+          date createdAt
+          date updatedAt
+      }
+
+      ASSIGNMENT {
+          ObjectId _id PK
+          ObjectId course FK
+          ObjectId instructor FK
+          string title
+          string description
+          string instructions
+          date dueDate
+          number maxMarks
+          boolean isPublished
+          date createdAt
+          date updatedAt
+      }
+
+      SUBMISSION {
+          ObjectId _id PK
+          ObjectId assignment FK
+          ObjectId course FK
+          ObjectId student FK
+          string content
+          string submissionUrl
+          string status
+          number marks
+          string feedback
+          date submittedAt
+          ObjectId evaluatedBy FK
+          date evaluatedAt
+          date createdAt
+          date updatedAt
+      }
+
+2. Collection Schemas
+--------------------------------------------------------------------------------
+
+A. users (User — ../server/src/models/User.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| name                 | String   | Required               | trim: true, minlength: 2, maxlength: 50.         |
+| email                | String   | Required               | unique: true, lowercase: true, trim: true.       |
+| password             | String   | Required               | select: false. Stored as bcryptjs hash (cost 12).|
+| role                 | String   | Default "student"      | Enum: "student", "instructor", "admin".          |
+| isActive             | Boolean  | Default true           | Deactivated accounts blocked at login & protect. |
+| bio                  | String   | Default ""             | trim: true, maxlength: 500.                      |
+| avatar               | String   | Default ""             | Reserved avatar URL/string.                      |
+| tokenVersion         | Number   | Default 0              | Incremented on logout, password/role/status edit.|
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+B. courses (Course — ../server/src/models/Course.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| title                | String   | Required               | trim: true, minlength: 3, maxlength: 120.        |
+| description          | String   | Required               | trim: true, minlength: 10, maxlength: 2000.      |
+| category             | String   | Default "Web Dev..."   | Enum of 8 course categories.                     |
+| level                | String   | Default "Beginner"     | Enum: "Beginner", "Intermediate", "Advanced".    |
+| status               | String   | Default "Draft"        | Enum: "Draft", "Published", "Archived".          |
+| thumbnail            | String   | Default ""             | Safe HTTP/HTTPS URL validated via Zod.           |
+| estimatedHours       | Number   | Default 0              | min: 0, max: 1000.                               |
+| instructor           | ObjectId | Required               | ref: "User". Owning instructor.                  |
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+C. lessons (Lesson — ../server/src/models/Lesson.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| course               | ObjectId | Required               | ref: "Course".                                   |
+| instructor           | ObjectId | Required               | ref: "User". Denormalized course owner.          |
+| title                | String   | Required               | trim: true, minlength: 2, maxlength: 150.        |
+| contentType          | String   | Default "text"         | Enum: "text", "video", "mixed".                  |
+| textContent          | String   | Default ""             | trim: true, maxlength: 20000.                    |
+| videoUrl             | String   | Default ""             | Safe HTTP/HTTPS URL, maxlength: 500.             |
+| durationMinutes      | Number   | Default 10             | min: 0, max: 600.                                |
+| order                | Number   | Required               | min: 1. Sequence within course curriculum.       |
+| isPublished          | Boolean  | Default true           | Controls student visibility and progress totals. |
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+D. enrollments (Enrollment — ../server/src/models/Enrollment.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| student              | ObjectId | Required               | ref: "User".                                     |
+| course               | ObjectId | Required               | ref: "Course". Unique pair with student.         |
+| status               | String   | Default "Active"       | Enum: "Active", "Completed", "Dropped".          |
+| progressPercent      | Number   | Default 0              | 0..100, recalculated from LessonProgress.        |
+| completedLessonsCount| Number   | Default 0              | min: 0.                                          |
+| totalLessonsCount    | Number   | Default 0              | min: 0. Published lesson count for course.       |
+| enrolledAt           | Date     | Default Date.now       | Initial enrollment timestamp.                    |
+| completedAt          | Date     | Default null           | Set when progressPercent reaches 100%.           |
+| lastAccessedAt       | Date     | Default Date.now       | Updated when viewing lessons or updating progress|
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+E. lessonprogresses (LessonProgress — ../server/src/models/LessonProgress.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| student              | ObjectId | Required               | ref: "User".                                     |
+| course               | ObjectId | Required               | ref: "Course".                                   |
+| lesson               | ObjectId | Required               | ref: "Lesson". Unique pair with student.         |
+| completed            | Boolean  | Default true           | Toggled via POST /api/lessons/:id/progress.      |
+| completedAt          | Date     | Default Date.now       | Timestamp of completion (or null if undone).     |
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+F. assignments (Assignment — ../server/src/models/Assignment.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| course               | ObjectId | Required               | ref: "Course".                                   |
+| instructor           | ObjectId | Required               | ref: "User".                                     |
+| title                | String   | Required               | trim: true, minlength: 2, maxlength: 150.        |
+| description          | String   | Required               | trim: true, minlength: 5, maxlength: 3000.       |
+| instructions         | String   | Default ""             | trim: true, maxlength: 3000.                     |
+| dueDate              | Date     | Default null           | Optional strict calendar date.                   |
+| maxMarks             | Number   | Default 100            | Required, min: 1, max: 1000.                     |
+| isPublished          | Boolean  | Default true           | Controls student visibility.                     |
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+G. submissions (Submission — ../server/src/models/Submission.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| assignment           | ObjectId | Required               | ref: "Assignment". Unique pair with student.     |
+| course               | ObjectId | Required               | ref: "Course".                                   |
+| student              | ObjectId | Required               | ref: "User".                                     |
+| content              | String   | Required               | trim: true, minlength: 5, maxlength: 10000.      |
+| submissionUrl        | String   | Default ""             | Safe HTTP/HTTPS link, maxlength: 500.            |
+| status               | String   | Default "Submitted"    | Enum: "Submitted", "Graded", "Returned".         |
+| marks                | Number   | Default null           | min: 0, max: 1000; bounded by assignment.maxMarks|
+| feedback             | String   | Default ""             | trim: true, maxlength: 2000.                     |
+| submittedAt          | Date     | Default Date.now       | Updated on resubmission.                         |
+| evaluatedBy          | ObjectId | Default null           | ref: "User". Evaluating instructor or admin.     |
+| evaluatedAt          | Date     | Default null           | Evaluation timestamp.                            |
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+3. Unique Constraints & Compound Indexes
+--------------------------------------------------------------------------------
+
++------------------+--------------------------------------------+------------------------------------------------+
+| Collection       | Indexed Fields                             | Query Pattern Served                           |
++------------------+--------------------------------------------+------------------------------------------------+
+| users            | email (unique: true)                       | Fast login lookup & DB duplicate email guard   |
+|                  | { role: 1, createdAt: -1 }                 | Admin user directory role filter & sort        |
+|                  | { isActive: 1, role: 1 }                   | Active user counts & admin status filtering    |
++------------------+--------------------------------------------+------------------------------------------------+
+| courses          | { instructor: 1, createdAt: -1 }           | Instructor "My Courses" paginated listing      |
+|                  | { instructor: 1, status: 1, createdAt: -1 }| Instructor status-filtered course queries      |
+|                  | { status: 1, category: 1, createdAt: -1 }  | Student catalog category filtering             |
+|                  | { status: 1, level: 1, createdAt: -1 }     | Student catalog difficulty-level filtering     |
++------------------+--------------------------------------------+------------------------------------------------+
+| lessons          | { course: 1, order: 1, createdAt: 1 }      | Ordered curriculum & reorder validation        |
+|                  | { course: 1, isPublished: 1, order: 1 }    | Enrolled student syllabus & progress totals    |
+|                  | { instructor: 1, course: 1 }               | Instructor dashboard lesson count              |
++------------------+--------------------------------------------+------------------------------------------------+
+| enrollments      | { student: 1, course: 1 } (unique: true)   | Prevents duplicate enrollment & fast lookup    |
+|                  | { student: 1, status: 1, updatedAt: -1 }   | Student enrollment list & dashboard activity   |
+|                  | { course: 1, status: 1, createdAt: -1 }    | Course student roster & enrollment metrics     |
++------------------+--------------------------------------------+------------------------------------------------+
+| lessonprogresses | { student: 1, lesson: 1 } (unique: true)   | One progress record per student per lesson     |
+|                  | { student: 1, course: 1, completed: 1 }    | Live per-course lesson completion counting     |
+|                  | { course: 1, lesson: 1 }                   | Lesson cleanup & bulk progress recalculation   |
++------------------+--------------------------------------------+------------------------------------------------+
+| assignments      | { course: 1, dueDate: 1, createdAt: -1 }   | Course assignment listing sorted by deadline   |
+|                  | { course: 1, isPublished: 1, createdAt: -1}| Student assignment queries                     |
+|                  | { instructor: 1, createdAt: -1 }           | Instructor assignment management & counts      |
++------------------+--------------------------------------------+------------------------------------------------+
+| submissions      | { assignment: 1, student: 1 } (unique)     | One active submission per student/assignment   |
+|                  | { course: 1, status: 1, submittedAt: -1 }  | Instructor course evaluation queues            |
+|                  | { student: 1, status: 1, submittedAt: -1 } | Student "My Submissions" list & grade lookup   |
+|                  | { assignment: 1, status: 1, submittedAt:-1}| Per-assignment submission counts & filtering   |
++------------------+--------------------------------------------+------------------------------------------------+
+
+4. Coordinated Validation & Cascade Integrity
+--------------------------------------------------------------------------------
+
+- Layer 1 (Request Sanitization): rejectMongoOperators rejects $, ., and prototype-pollution keys across req.body, req.query, and req.params.
+- Layer 2 (Zod Schemas & Validators): validateBody enforces trimmed string lengths, email format, safe HTTP/HTTPS URLs, strict YYYY-MM-DD calendar date validation (rejecting JS rollover dates like "2026-02-30"), and content-type conditional requirements on lessons; parsePaginationAndSort validates page, limit (<= 100), allowlisted sortBy, and sortOrder.
+- Layer 3 (Mongoose ODM): Enforces schema types, enums, numeric bounds, timestamps, and unique constraints.
+- Connection & Database Name Configuration (../server/src/config/db.js): Connects via Mongoose 9 with serverSelectionTimeoutMS: 10000, maxPoolSize: 10, bounded transient-connection retries (3 attempts), connection lifecycle listeners, and optional MONGODB_DB_NAME override when MONGODB_URI omits a path database.
+- Cascade Cleanup & Atomic Progress Sync: runWithOptionalTransaction wraps deleteCourseCascade, deleteAssignment, createLesson, updateLesson (on publish toggle), deleteLesson, updateLessonProgress, unenrollFromCourse, and admin deleteUser sequentially inside session.withTransaction on MongoDB Atlas replica sets, with automatic sequential fallback strictly on standalone unsupported-transaction errors.

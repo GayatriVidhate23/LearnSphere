@@ -1,0 +1,325 @@
+LearnSphere API Documentation
+================================================================================
+
+This document details every implemented HTTP endpoint in server/src/app.js and server/src/routes/.
+
+- Base URL (Local Development): http://localhost:5000
+- Content Type: application/json (JSON body limit: 10kb)
+- Authentication: HttpOnly cookie learnsphere_token (or optional Authorization: Bearer <jwt_token> header)
+- CSRF Header (Required for state-changing cookie requests): X-CSRF-Token matching learnsphere_csrf cookie (obtained via GET /api/auth/csrf-token or auth responses)
+- Standard Error Format: { "success": false, "message": "<reason>", "errors"?: [{ "field": "...", "message": "..." }] }
+
+1. System & Health Endpoints
+--------------------------------------------------------------------------------
+
+GET / — API Welcome
+~~~~~~~~~~~~~~~~~~~
+- Access: Public
+- Response (200 OK): { "success": true, "message": "Welcome to LearnSphere API" }
+
+GET /api/health — Health & Database Status
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Public (excluded from apiLimiter)
+- Response (200 OK):
+  { "success": true, "message": "LearnSphere API is running", "database": "connected" }
+  Note: database is "connected" when mongoose.connection.readyState === 1, otherwise "disconnected".
+
+2. Authentication, CSRF & Profile (/api/auth)
+--------------------------------------------------------------------------------
+
+Rate limits:
+- authLimiter (25 requests / 15 minutes per IP) on POST /api/auth/register and POST /api/auth/login.
+- passwordLimiter (10 requests / 15 minutes per IP) on PUT /api/auth/password.
+- apiLimiter (300 requests / 15 minutes per IP) across /api/* (excluding /api/health and /api/auth/csrf-token).
+
+GET /api/auth/csrf-token
+~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Public
+- Behaviour: Sets readable learnsphere_csrf cookie and returns { "success": true, "csrfToken": "<64_char_hex_token>" }.
+
+POST /api/auth/register
+~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Public (authLimiter + CSRF + Zod registerSchema)
+- Request Body:
+  - name (string, required, trimmed, 2–50 chars)
+  - email (string, required, valid email format, lowercased)
+  - password (string, required, 8–128 chars)
+  - role (optional string, "student" | "instructor", default "student"; "admin" rejected with 400)
+- Success Response (201 Created): Sets HttpOnly learnsphere_token + learnsphere_csrf and returns { success: true, message, csrfToken, user }.
+- Error Responses: 400 (Zod validation or disallowed role), 403 (CSRF), 409 (duplicate email), 429, 500.
+
+POST /api/auth/login
+~~~~~~~~~~~~~~~~~~~~
+- Access: Public (authLimiter + CSRF + Zod loginSchema)
+- Request Body: email (string, required), password (string, required).
+- Success Response (200 OK): Sets HttpOnly learnsphere_token + learnsphere_csrf and returns { success: true, message, csrfToken, user }.
+- Error Responses: 400 (missing fields / operator key), 401 ("Invalid email or password"), 403 (CSRF error or deactivated account), 429, 500.
+
+POST /api/auth/logout
+~~~~~~~~~~~~~~~~~~~~~
+- Access: Public (CSRF Required when cookie-based)
+- Behaviour: Increments user.tokenVersion if valid token matches and clears learnsphere_token and learnsphere_csrf cookies.
+- Success Response (200 OK): { "success": true, "message": "Logged out successfully" }
+
+GET /api/auth/me
+~~~~~~~~~~~~~~~~
+- Access: Private (protect)
+- Success Response (200 OK): { "success": true, "user": { id, name, email, role, isActive, bio, avatar, createdAt } }
+- Error Responses: 401, 403 (deactivated account).
+
+PUT /api/auth/profile
+~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (protect + CSRF + Zod updateProfileSchema)
+- Request Body: name (2–50 chars, required), bio (optional string, max 500 chars).
+- Success Response (200 OK): { "success": true, "message": "Profile updated successfully", "user": { ... } }
+- Error Responses: 400, 401, 403, 404, 500.
+
+PUT /api/auth/password
+~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (protect + CSRF + passwordLimiter + Zod changePasswordSchema)
+- Request Body: currentPassword (required), newPassword (8–128 chars, must differ from currentPassword).
+- Behaviour: Verifies currentPassword, updates hash (cost 12), increments tokenVersion, rotates auth & CSRF cookies.
+- Success Response (200 OK): { "success": true, "message": "Password updated successfully", "csrfToken": "..." }
+- Error Responses: 400, 401, 403, 404, 429, 500.
+
+3. Role-Specific Dashboard (/api/dashboard)
+--------------------------------------------------------------------------------
+
+GET /api/dashboard
+~~~~~~~~~~~~~~~~~~
+- Access: Private (protect)
+- Success Response (200 OK):
+  - Student: { success: true, role: "student", stats, recentEnrollments, upcomingAssignments, recentGrades }
+  - Instructor: { success: true, role: "instructor", stats, recentCourses, pendingEvaluations }
+  - Admin: { success: true, role: "admin", stats, recentUsers, recentCourses }
+- Error Responses: 401, 403 (deactivated), 500.
+
+4. Courses (/api/courses)
+--------------------------------------------------------------------------------
+
+All routes require protect and CSRF on mutating requests.
+
+GET /api/courses
+~~~~~~~~~~~~~~~~
+- Access: Private (student, instructor, admin)
+- Query Parameters:
+  - category: one of COURSE_CATEGORIES (invalid returns 400)
+  - level: "Beginner" | "Intermediate" | "Advanced" (invalid returns 400)
+  - status: "Draft" | "Published" | "Archived" (students requesting non-"Published" receive 403)
+  - scope: for instructors, "mine" (default, own courses) or "catalog" (published courses)
+  - enrolledOnly: "true" for students to filter to active/completed enrollments
+  - instructor: ObjectId (admin only)
+  - search: regex-escaped case-insensitive match on title or description
+  - page (int >= 1), limit (1..100, default 10), sortBy (createdAt | updatedAt | title | level | status | estimatedHours), sortOrder (asc | desc)
+- Success Response (200 OK): { success: true, count, courses: [...], pagination: { ... } }
+
+POST /api/courses
+~~~~~~~~~~~~~~~~~
+- Access: Private (instructor, admin) + Zod createCourseSchema
+- Request Body: title (3–120 chars), description (10–2000 chars), category, level, status ("Draft"|"Published"|"Archived"), thumbnail (safe HTTP/HTTPS URL), estimatedHours (0–1000), instructorId (admin optional).
+- Success Response (201 Created): { success: true, message: "Course created successfully", course }
+
+GET /api/courses/:id
+~~~~~~~~~~~~~~~~~~~~
+- Access: Private (Draft/Archived visible only to owning instructor or admin; 404 otherwise)
+- Success Response (200 OK): { success: true, course, lessons, assignments }
+
+PUT /api/courses/:id
+~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin) + Zod updateCourseSchema
+- Success Response (200 OK): { success: true, message: "Course updated successfully", course }
+- Error Responses: 400, 401, 403 (non-owner), 404, 500.
+
+DELETE /api/courses/:id
+~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin)
+- Behaviour: Atomically deletes the course and its lessons, enrollments, lesson progress records, assignments, and submissions via runWithOptionalTransaction.
+- Success Response (200 OK): { success: true, message: "Course deleted successfully" }
+
+5. Lessons & Lesson Progress (/api/lessons)
+--------------------------------------------------------------------------------
+
+All routes require protect and CSRF on mutating requests.
+
+GET /api/lessons/course/:courseId
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor, admin, or enrolled student; non-enrolled student receives 403)
+- Success Response (200 OK): { success: true, lessons: [...] }
+
+PUT /api/lessons/course/:courseId/reorder
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin) + Zod reorderLessonsSchema
+- Request Body: { "lessonIds": ["<id1>", "<id2>", ...] } (must match all lessons in course without duplicates)
+- Success Response (200 OK): { success: true, message: "Lesson order updated successfully", lessons }
+
+POST /api/lessons
+~~~~~~~~~~~~~~~~~
+- Access: Private (instructor, admin — must own target course) + Zod createLessonSchema
+- Request Body: course (ObjectId), title (2–150 chars), contentType ("text"|"video"|"mixed"), textContent (max 20000), videoUrl (safe HTTP/HTTPS URL), durationMinutes (0–600), order (optional int >= 1), isPublished (boolean).
+- Behaviour: Creates lesson and updates enrolled students' totalLessonsCount and progressPercent.
+- Success Response (201 Created): { success: true, message: "Lesson created successfully", lesson }
+
+GET /api/lessons/:id
+~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor, admin, or enrolled student for published lessons; unenrolled returns 403)
+- Success Response (200 OK): { success: true, lesson, course, enrollment, syllabus, navigation: { prevLessonId, nextLessonId } }
+
+PUT /api/lessons/:id
+~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin) + Zod updateLessonSchema
+- Success Response (200 OK): { success: true, message: "Lesson updated successfully", lesson }
+
+DELETE /api/lessons/:id
+~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin)
+- Behaviour: Deletes lesson and associated LessonProgress records, then recalculates enrollment progress for the course.
+- Success Response (200 OK): { success: true, message: "Lesson deleted successfully" }
+
+POST /api/lessons/:id/progress
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (student enrolled in course) + Zod lessonProgressSchema
+- Request Body: { "completed": true | false }
+- Behaviour: Upserts LessonProgress and recalculates Enrollment (completedLessonsCount, totalLessonsCount, progressPercent, status, completedAt).
+- Success Response (200 OK): { success: true, message, progress, enrollment }
+
+6. Enrollments (/api/enrollments)
+--------------------------------------------------------------------------------
+
+GET /api/enrollments/my
+~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (student)
+- Query Parameters: status ("Active"|"Completed"|"Dropped"), search, page, limit, sortBy, sortOrder.
+- Success Response (200 OK): { success: true, count, enrollments, pagination }
+
+POST /api/enrollments
+~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (student) + Zod enrollmentSchema
+- Request Body: { "courseId": "<courseObjectId>" }
+- Behaviour: Enrolls student in a Published course (returns 409 if already actively enrolled, 404 if course missing or not Published).
+- Success Response (201 Created): { success: true, message, enrollment }
+
+DELETE /api/enrollments/:courseId
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (student)
+- Behaviour: Removes student's enrollment and LessonProgress records for that course.
+- Success Response (200 OK): { success: true, message: "Unenrolled from course successfully" }
+
+GET /api/enrollments/course/:courseId/students
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin)
+- Success Response (200 OK): { success: true, count, course, students, pagination }
+
+7. Assignments (/api/assignments)
+--------------------------------------------------------------------------------
+
+GET /api/assignments
+~~~~~~~~~~~~~~~~~~~~
+- Access: Private
+- Behaviour: Students receive published assignments from enrolled courses (with mySubmission attached); instructors receive assignments for their courses (with submissionStats); admins receive all assignments.
+- Query Parameters: courseId, search, page, limit, sortBy (createdAt|dueDate|title|maxMarks), sortOrder.
+- Success Response (200 OK): { success: true, count, assignments, pagination }
+
+POST /api/assignments
+~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin) + Zod createAssignmentSchema
+- Request Body: course (ObjectId), title (2–150), description (5–3000), instructions (<=3000), dueDate (optional strict YYYY-MM-DD or null), maxMarks (1–1000), isPublished (boolean).
+- Success Response (201 Created): { success: true, message: "Assignment created successfully", assignment }
+
+GET /api/assignments/:id
+~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor, admin, or enrolled student for published assignment)
+- Success Response (200 OK): { success: true, assignment }
+
+PUT /api/assignments/:id
+~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin) + Zod updateAssignmentSchema
+- Success Response (200 OK): { success: true, message: "Assignment updated successfully", assignment }
+
+DELETE /api/assignments/:id
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin)
+- Behaviour: Atomically deletes assignment and all related Submissions.
+- Success Response (200 OK): { success: true, message: "Assignment deleted successfully" }
+
+8. Submissions & Evaluation (/api/submissions)
+--------------------------------------------------------------------------------
+
+GET /api/submissions
+~~~~~~~~~~~~~~~~~~~~
+- Access: Private
+- Behaviour: Students receive only their own submissions; instructors receive submissions for courses they own; admins receive all submissions.
+- Query Parameters: courseId, assignmentId, status ("Submitted"|"Graded"|"Returned"), search, page, limit, sortBy (submittedAt|evaluatedAt|status|marks), sortOrder.
+- Success Response (200 OK): { success: true, count, submissions, pagination }
+
+POST /api/submissions
+~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (student enrolled in course) + Zod createSubmissionSchema
+- Request Body: assignmentId (ObjectId), content (5–10000 chars), submissionUrl (optional safe HTTP/HTTPS URL).
+- Behaviour: Creates submission (201) or updates ungraded submission (200). Graded submissions cannot be overwritten (400).
+- Success Response (201 Created / 200 OK): { success: true, message, submission }
+
+GET /api/submissions/:id
+~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (submitting student, course's instructor, or admin; others receive 403)
+- Success Response (200 OK): { success: true, submission }
+
+PATCH /api/submissions/:id/evaluate
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Private (owning instructor or admin) + Zod evaluateSubmissionSchema
+- Request Body: marks (0 <= marks <= assignment.maxMarks), feedback (<=2000 chars), status ("Graded" | "Returned").
+- Success Response (200 OK): { success: true, message: "Submission evaluated successfully", submission }
+
+9. Admin Management (/api/admin)
+--------------------------------------------------------------------------------
+
+All routes under /api/admin require protect + authorizeRoles("admin") and CSRF on mutating requests.
+
+GET /api/admin/stats
+~~~~~~~~~~~~~~~~~~~~
+- Success Response (200 OK): { success: true, stats: { totalUsers, activeUsersCount, studentsCount, instructorsCount, adminsCount, totalCourses, publishedCourses, draftCourses, archivedCourses, totalLessons, totalEnrollments, completedEnrollments, averageCourseCompletion, totalAssignments, totalSubmissions, pendingSubmissions, gradedSubmissions, returnedSubmissions } }
+
+GET /api/admin/users
+~~~~~~~~~~~~~~~~~~~~
+- Query Parameters: role ("student"|"instructor"|"admin"), isActive ("true"|"false"), search, page, limit, sortBy (createdAt|name|email|role), sortOrder.
+- Success Response (200 OK): { success: true, count, users, pagination }
+
+POST /api/admin/users
+~~~~~~~~~~~~~~~~~~~~~
+- Request Body: Zod adminCreateUserSchema (name, email, password, role, bio, isActive).
+- Success Response (201 Created): { success: true, message: "User created successfully", user }
+
+PATCH /api/admin/users/:id
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Request Body: Zod adminUpdateUserSchema (name, role, isActive, bio). Self-deactivation and self-role changes are blocked (400). Role or active-status changes increment tokenVersion.
+- Success Response (200 OK): { success: true, message: "User updated successfully", user }
+
+DELETE /api/admin/users/:id
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Behaviour: Prevents self-deletion (400); deletes non-self user and atomically cleans up their enrollments, progress, submissions, and (for instructors) owned courses via deleteCourseCascade.
+- Success Response (200 OK): { success: true, message: "User deleted successfully" }
+
+10. Common Middleware & Error Status Codes
+--------------------------------------------------------------------------------
+
++--------+-----------------------------------------------+------------------------------------------------------+
+| Status | Trigger                                       | Example Response                                     |
++--------+-----------------------------------------------+------------------------------------------------------+
+| 400    | Zod validation error, invalid JSON, Mongo     | { "success": false, "message": "Invalid JSON         |
+|        | operator key ($ / .), invalid ID/date/sort    | payload" }                                           |
++--------+-----------------------------------------------+------------------------------------------------------+
+| 401    | Missing auth cookie/header, expired/invalid   | { "success": false, "message": "Invalid or expired   |
+|        | JWT, or tokenVersion mismatch                 | token." }                                            |
++--------+-----------------------------------------------+------------------------------------------------------+
+| 403    | Role boundary violation, non-owner mutation,  | { "success": false, "message": "You do not have      |
+|        | unenrolled access, deactivated user, CSRF     | permission to perform this action." }                |
++--------+-----------------------------------------------+------------------------------------------------------+
+| 404    | Unmatched route, missing ID, or draft course  | { "success": false, "message": "Course not found" }  |
++--------+-----------------------------------------------+------------------------------------------------------+
+| 409    | Duplicate email or duplicate course enrollment| { "success": false, "message": "You are already ..." }|
++--------+-----------------------------------------------+------------------------------------------------------+
+| 429    | Exceeded authLimiter, passwordLimiter, or     | { "success": false, "message": "Too many             |
+|        | apiLimiter threshold                          | authentication attempts. Please try again later." }  |
++--------+-----------------------------------------------+------------------------------------------------------+
+| 500    | Unexpected unhandled error (internal message  | { "success": false, "message": "Internal server      |
+|        | hidden from client)                           | error" }                                             |
++--------+-----------------------------------------------+------------------------------------------------------+

@@ -1,0 +1,86 @@
+LearnSphere Security Overview
+================================================================================
+
+This document describes the security controls implemented across the LearnSphere backend and frontend, along with remaining operational considerations.
+
+1. Implemented Security Controls
+--------------------------------------------------------------------------------
+
+HttpOnly Cookie Authentication & Session Security (../server/src/utils/cookies.js, ../server/src/middleware/authMiddleware.js, ../client/src/api/axios.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- JWTs are issued strictly inside the HttpOnly cookie learnsphere_token (7-day expiry) and omitted from JSON login, registration, and password-change responses so client JavaScript cannot read or exfiltrate tokens from localStorage or document.cookie.
+- Cookie security flags:
+  - httpOnly: true on learnsphere_token.
+  - sameSite: configurable via COOKIE_SAME_SITE (defaults to "lax"; enforces secure: true automatically when "none" is selected).
+  - secure: defaults to true when NODE_ENV === "production" (configurable via COOKIE_SECURE).
+- Client session restoration calls GET /api/auth/me with withCredentials: true and dispatches "learnsphere:unauthorized" on unexpected 401 responses.
+- protect extracts the JWT via extractAuthToken(req), verifies signature/expiry, validates decoded.userId ObjectId format, confirms user existence, checks user.isActive === true (returning 403 if deactivated), and validates (decoded.tokenVersion ?? 0) === (user.tokenVersion ?? 0).
+
+CSRF Protection & Origin Validation (../server/src/middleware/csrfMiddleware.js, ../client/src/api/axios.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- All state-changing requests (POST, PUT, PATCH, DELETE) authenticated via cookies (plus public auth POST routes /register, /login, /logout) pass through csrfProtect:
+  - Validates the Origin header (when present) against allowed origins configured in CLIENT_URL.
+  - Compares the learnsphere_csrf cookie against the X-CSRF-Token header using constant-time crypto.timingSafeEqual.
+  - Rejects missing, mismatched, or cross-origin mutations with HTTP 403.
+- Axios automatically retrieves /api/auth/csrf-token when needed, injects X-CSRF-Token on mutating requests, and retries once if a CSRF token expires mid-session.
+
+Role-Based Access Control & Privilege-Escalation Prevention (../server/src/middleware/roleMiddleware.js, ../server/src/utils/zodSchemas.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- All permissions are enforced server-side via authorizeRoles("student" | "instructor" | "admin") in addition to frontend Route guards (RoleRoute).
+- Public self-registration (POST /api/auth/register) strictly validates role against PUBLIC_REGISTER_ROLES = ["student", "instructor"] via Zod, rejecting "admin" self-assignment with HTTP 400.
+- Initial Administrator provisioning uses the dedicated CLI script server/src/utils/createAdmin.js (`npm run create-admin`), which requires explicit interactive or environment-provided credentials (no hardcoded passwords or default admin accounts) and hashes with bcryptjs cost 12.
+- Administrative user management (/api/admin/*) requires role === "admin" and explicitly blocks administrators from deactivating, demoting, or deleting their own account (HTTP 400).
+
+Resource Ownership & Enrollment Gating (../server/src/utils/courseAccess.js, ../server/src/controllers/)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Instructors can only edit, delete, reorder lessons, create assignments, view student rosters, or evaluate submissions for courses where course.instructor === req.user._id (non-owners receive HTTP 403).
+- Students can only browse Published courses (draft/archived access returns 403/404), cannot open full lesson content without an active/completed enrollment (403), cannot view or submit assignments for non-enrolled courses (403), cannot overwrite already-graded submissions (400), and cannot inspect another student's submissions (403).
+- Instructor evaluations verify marks <= assignment.maxMarks server-side (400).
+
+Token Versioning & Session Revocation (../server/src/controllers/authController.js, ../server/src/controllers/adminController.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Each User stores tokenVersion (default 0), embedded in every signed JWT.
+- Logout increments user.tokenVersion and clears cookies.
+- Password change validates currentPassword, rejects reuse of currentPassword, hashes with bcryptjs (cost 12), increments tokenVersion, and rotates active auth and CSRF cookies.
+- Admin deactivation or role changes on a user increment their tokenVersion so stale sessions fail immediately.
+
+Password Hashing & Sensitive Data Suppression
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Passwords are hashed with bcryptjs using 12 salt rounds (BCRYPT_SALT_ROUNDS = 12).
+- UserSchema sets password: { select: false }; password hashes and tokenVersion are omitted from all API responses via formatUser.
+
+Zod Request Validation, Sanitization & Safe URLs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- validateBody middleware validates all mutation bodies using Zod schemas (trimmed lengths, email checks, enum enforcement, conditional text/video requirements, strict calendar dates via parseOptionalDate, and finite numeric bounds).
+- isSafeHttpUrl validates thumbnail, lesson videoUrl, and submissionUrl values to permit only http:// or https:// URLs, blocking javascript:, data:, and vbscript: payloads.
+- rejectMongoOperators recursively blocks keys beginning with $, containing ., or matching __proto__/constructor/prototype across req.body, req.query, and req.params without mutating Express 5 read-only getters.
+- escapeRegex escapes regex metacharacters before constructing case-insensitive RegExp search filters.
+- JSON body size is capped at 10kb via express.json({ limit: "10kb" }).
+
+Rate Limiting, HTTP Headers & Secret Hygiene
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- authLimiter: 25 requests / 15 minutes per IP on POST /api/auth/register and POST /api/auth/login.
+- passwordLimiter: 10 requests / 15 minutes per IP on PUT /api/auth/password.
+- apiLimiter: 300 requests / 15 minutes per IP on /api/* (excluding /api/health and /api/auth/csrf-token).
+- helmet() applies HTTP security headers; cors enforces strict multi-origin CLIENT_URL validation with credentials: true.
+- server.js refuses startup if MONGODB_URI or JWT_SECRET is missing, and requires JWT_SECRET >= 32 characters in production.
+- Global error middleware maps SyntaxError, ValidationError, and CastError to 400 and masks 500 error details.
+- .gitignore excludes .env, .env.* (preserving .env.example), node_modules/, dist/, .vite/, logs, and coverage/.
+
+2. Remaining Operational & Security Considerations
+--------------------------------------------------------------------------------
+
++----------------------+---------------------------------------------+---------------------------------------------+
+| Area                 | Current State / Limitation                  | Recommended Future Improvement              |
++----------------------+---------------------------------------------+---------------------------------------------+
+| Session Scope        | tokenVersion is tracked per user rather     | Store per-device refresh/session token IDs  |
+|                      | than per device, so logout or password      | if selective single-device revocation is    |
+|                      | change invalidates all active sessions.     | required.                                   |
++----------------------+---------------------------------------------+---------------------------------------------+
+| Rate-Limit Store     | express-rate-limit uses the default         | Attach a shared Redis store (e.g.,          |
+|                      | in-memory store (resets on restart; single  | rate-limit-redis) when scaling horizontally |
+|                      | process only).                              | across multiple backend instances.          |
++----------------------+---------------------------------------------+---------------------------------------------+
+| Account Recovery     | Email verification, forgot-password links,  | Integrate a transactional email provider    |
+|                      | and MFA are not implemented.                | with signed one-time recovery tokens.       |
++----------------------+---------------------------------------------+---------------------------------------------+
